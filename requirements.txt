@@ -1,3 +1,5 @@
+
 fastmcp
 google-genai
+groq
 uvicorn
