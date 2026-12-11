@@ -8,16 +8,21 @@ from fastmcp import FastMCP
 from fastmcp.server.auth import StaticTokenVerifier
 from google import genai
 
-api_key = os.environ.get("GEMINI_API_KEY")
-groq_key = os.environ.get("GROQ_API_KEY")
-auth_token = os.environ.get("MCP_AUTH_TOKEN")
+# ---------------- CONFIGURATION ----------------
 
-if not auth_token:
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+GROQ_KEY = os.environ.get("GROQ_API_KEY")
+AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN")
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GROQ_MODEL = "openai/gpt-oss-20b"
+
+if not AUTH_TOKEN:
     raise RuntimeError("MCP_AUTH_TOKEN is missing")
 
 auth = StaticTokenVerifier(
     tokens={
-        auth_token: {
+        AUTH_TOKEN: {
             "sub": "admin",
             "client_id": "mcp-client"
         }
@@ -26,77 +31,180 @@ auth = StaticTokenVerifier(
 
 mcp = FastMCP("Free AI MCP Server", auth=auth)
 
-gemini_client = genai.Client(api_key=api_key) if api_key else None
+gemini_client = (
+    genai.Client(api_key=GEMINI_KEY)
+    if GEMINI_KEY else None
+)
+
+# ---------------- GEMINI ----------------
+
+def ask_gemini_provider(prompt: str) -> str:
+    if not gemini_client:
+        raise RuntimeError("GEMINI_API_KEY is missing")
+
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt
+    )
+
+    if not response.text:
+        raise RuntimeError("Gemini returned an empty response")
+
+    return response.text
 
 
-def ask_groq(prompt: str) -> str:
-    if not groq_key:
+# ---------------- GROQ ----------------
+
+def groq_request(endpoint: str, method="GET", payload=None):
+    if not GROQ_KEY:
         raise RuntimeError("GROQ_API_KEY is missing")
 
-    url = "https://api.groq.com/openai/v1/chat/completions"
+    url = "https://api.groq.com/openai/v1/" + endpoint
 
-    payload = {
-        "model": "openai/gpt-oss-20b",
-        "messages": [
-            {"role": "user", "content": prompt}
-        ]
+    headers = {
+        "Authorization": "Bearer " + GROQ_KEY,
+        "Content-Type": "application/json"
     }
+
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
 
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {groq_key}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
+        data=data,
+        headers=headers,
+        method=method
     )
 
-    with urllib.request.urlopen(request, timeout=60) as response:
-        result = json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8"))
 
-    return result["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Groq HTTP {error.code}: {detail[:700]}"
+        )
 
+
+def ask_groq_provider(prompt: str) -> str:
+    result = groq_request(
+        "chat/completions",
+        method="POST",
+        payload={
+            "model": GROQ_MODEL,
+            "messages": [
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": 0.7,
+            "max_completion_tokens": 2048
+        }
+    )
+
+    choices = result.get("choices", [])
+
+    if not choices:
+        raise RuntimeError("Groq returned no answer")
+
+    answer = choices[0]["message"].get("content")
+
+    if not answer:
+        raise RuntimeError("Groq returned an empty response")
+
+    return answer
+
+
+# ---------------- MAIN AI TOOL ----------------
 
 @mcp.tool()
 def ask_gemini(prompt: str) -> str:
-    """Ask AI. Automatically try Groq if Gemini fails."""
+    """
+    Ask AI using Gemini first.
+    Automatically switch to Groq if Gemini fails.
+    """
 
     errors = []
 
-    if gemini_client:
-        try:
-            response = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt
-            )
-            if response.text:
-                return "Provider: Gemini\n\n" + response.text
-            errors.append("Gemini returned an empty response.")
-        except Exception as e:
-            errors.append("Gemini failed: " + str(e))
+    # Try Gemini first
+    try:
+        answer = ask_gemini_provider(prompt)
+        return "Provider: Gemini\n\n" + answer
 
-    if groq_key:
-        try:
-            answer = ask_groq(prompt)
-            return "Provider: Groq (fallback)\n\n" + answer
-        except Exception as e:
-            errors.append("Groq failed: " + str(e))
-    else:
-        errors.append("Groq API key is missing.")
+    except Exception as error:
+        errors.append("Gemini error: " + str(error))
 
-    return "All AI providers failed:\n" + "\n".join(errors)
+    # Automatic fallback to Groq
+    try:
+        answer = ask_groq_provider(prompt)
+        return (
+            "Provider: Groq (Automatic Fallback)\n\n"
+            + answer
+        )
 
+    except Exception as error:
+        errors.append("Groq error: " + str(error))
+
+    return (
+        "ALL AI PROVIDERS FAILED\n\n"
+        + "\n\n".join(errors)
+    )
+
+
+# ---------------- PROVIDER STATUS ----------------
 
 @mcp.tool()
 def gemini_status() -> str:
-    """Check which AI providers are configured."""
+    """
+    Check actual API access and model availability.
+    """
 
-    return (
-        "Gemini: " + ("Configured" if api_key else "Missing") + "\n" +
-        "Groq: " + ("Configured" if groq_key else "Missing")
-    )
+    results = []
 
+    # Test Gemini model access
+    if not gemini_client:
+        results.append("Gemini: API key missing")
+    else:
+        try:
+            gemini_client.models.get(model=GEMINI_MODEL)
+            results.append(
+                f"Gemini: API access OK ({GEMINI_MODEL})"
+            )
+        except Exception as error:
+            results.append(
+                "Gemini: API test failed - " + str(error)[:500]
+            )
+
+    # Test Groq API key and model availability
+    if not GROQ_KEY:
+        results.append("Groq: API key missing")
+    else:
+        try:
+            data = groq_request("models")
+            available = [
+                model.get("id")
+                for model in data.get("data", [])
+            ]
+
+            if GROQ_MODEL in available:
+                results.append(
+                    f"Groq: API access OK ({GROQ_MODEL})"
+                )
+            else:
+                results.append(
+                    "Groq: Key accepted, but configured model "
+                    "was not found in available models."
+                )
+
+        except Exception as error:
+            results.append(
+                "Groq: API test failed - " + str(error)[:500]
+            )
+
+    return "\n".join(results)
+
+
+# ---------------- START SERVER ----------------
 
 if __name__ == "__main__":
     mcp.run(
